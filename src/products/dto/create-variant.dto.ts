@@ -26,25 +26,26 @@ export class CreateVariantDto {
   productId: string;
 
   /**
-   * Género de la variante
+   * Género de la variante (obligatorio solo si la categoría usa tallas)
    * @example "MEN"
    */
   @IsEnum(Gender, { message: 'gender debe ser MEN, WOMEN o KIDS' })
-  @IsNotEmpty({ message: 'gender es obligatorio' })
-  gender: Gender;
+  @IsOptional()
+  gender?: Gender | null;
 
   /**
-   * Talla de la variante
+   * Talla de la variante (obligatoria solo si la categoría usa tallas)
    * @example "M"
    */
   @IsEnum(Size, { message: 'size debe ser S, M, L, XL, XXL o XXXL' })
-  @IsNotEmpty({ message: 'size es obligatorio' })
-  size: Size;
+  @IsOptional()
+  size?: Size | null;
 
   /**
-   * Color de la variante
+   * Color del estampado (opcional)
    * @example "Negro"
    */
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
   @IsString({ message: 'El color debe ser un texto' })
   @IsOptional()
   color?: string;
@@ -57,9 +58,13 @@ export class CreateVariantDto {
   @IsOptional()
   colorHex?: string;
 
-  @Transform(({ value }) => (typeof value === 'string' ? value.toUpperCase() : value))
-  @IsString({ message: 'El color de franela debe ser un texto' })
-  @IsNotEmpty({ message: 'El color de franela es obligatorio' })
+  /**
+   * Color de la prenda u objeto, el que elige el cliente
+   * @example "NEGRA"
+   */
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @IsString({ message: 'El color del producto debe ser un texto' })
+  @IsNotEmpty({ message: 'El color del producto es obligatorio' })
   shirtColor: string;
 
   /**
@@ -87,7 +92,7 @@ export class CreateVariantDto {
    * @example 12.99
    */
   @IsNumber({ maxDecimalPlaces: 2 }, { message: 'El precio debe ser un número válido (máx 2 decimales)' })
-  @Min(0, { message: 'El precio no puede ser negativo' })
+  @Min(0.01, { message: 'El precio debe ser mayor a 0' })
   @IsNotEmpty({ message: 'El precio es obligatorio' })
   price: number;
 

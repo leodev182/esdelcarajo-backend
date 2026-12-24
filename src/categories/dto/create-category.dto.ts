@@ -4,6 +4,7 @@ import {
   IsOptional,
   IsHexColor,
   IsInt,
+  IsBoolean,
   Min,
 } from 'class-validator';
 
@@ -53,4 +54,12 @@ export class CreateCategoryDto {
   @Min(0, { message: 'El orden debe ser mayor o igual a 0' })
   @IsOptional()
   order?: number;
+
+  /**
+   * Si es false, sus productos no llevan talla ni género
+   * @example true
+   */
+  @IsBoolean({ message: 'hasSizes debe ser verdadero o falso' })
+  @IsOptional()
+  hasSizes?: boolean;
 }

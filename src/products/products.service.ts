@@ -18,7 +18,14 @@ import { CreateVariantDto } from './dto/create-variant.dto';
 import { UpdateVariantDto } from './dto/update-variant.dto';
 import { CreateProductImageDto } from './dto/create-product-image.dto';
 import { QueryProductsDto } from './dto/query-products.dto';
-import { Product, ProductVariant, ProductImage, Prisma } from '@prisma/client';
+import {
+  Gender,
+  Prisma,
+  Product,
+  ProductImage,
+  ProductVariant,
+  Size,
+} from '@prisma/client';
 
 @Injectable()
 export class ProductsService {
@@ -39,6 +46,60 @@ export class ProductsService {
       .replace(/[\u0300-\u036f]/g, '')
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
+  }
+
+  /**
+   * Exige talla y género si la categoría los usa; si no, los deja vacíos.
+   */
+  private resolveSizeAndGender(
+    hasSizes: boolean,
+    size?: Size | null,
+    gender?: Gender | null,
+  ) {
+    if (!hasSizes) return { size: null, gender: null };
+
+    if (!size || !gender) {
+      throw new BadRequestException(
+        'La talla y el género son obligatorios en esta categoría',
+      );
+    }
+
+    return { size, gender };
+  }
+
+  /**
+   * El índice único de la DB no detecta repetidos cuando talla y género son null,
+   * ni cuando el color solo cambia en mayúsculas.
+   */
+  private async assertVariantIsUnique(
+    productId: string,
+    variant: {
+      size: Size | null;
+      gender: Gender | null;
+      color: string;
+      shirtColor: string | null;
+    },
+    excludeId?: string,
+  ) {
+    const duplicate = await this.prisma.productVariant.findFirst({
+      where: {
+        productId,
+        isActive: true,
+        size: variant.size,
+        gender: variant.gender,
+        color: { equals: variant.color, mode: 'insensitive' },
+        shirtColor: variant.shirtColor
+          ? { equals: variant.shirtColor, mode: 'insensitive' }
+          : null,
+        ...(excludeId && { NOT: { id: excludeId } }),
+      },
+    });
+
+    if (duplicate) {
+      throw new ConflictException(
+        `Ya existe una variante igual en este producto (SKU "${duplicate.sku}")`,
+      );
+    }
   }
 
   /**
@@ -523,6 +584,7 @@ export class ProductsService {
     try {
       const product = await this.prisma.product.findUnique({
         where: { id: createVariantDto.productId },
+        include: { category: true },
       });
 
       if (!product) {
@@ -533,6 +595,19 @@ export class ProductsService {
           `Producto con ID "${createVariantDto.productId}" no encontrado`,
         );
       }
+
+      const { size, gender } = this.resolveSizeAndGender(
+        product.category.hasSizes,
+        createVariantDto.size,
+        createVariantDto.gender,
+      );
+
+      await this.assertVariantIsUnique(product.id, {
+        size,
+        gender,
+        color: createVariantDto.color ?? '',
+        shirtColor: createVariantDto.shirtColor,
+      });
 
       const conflictingVariant: ProductVariant | null =
         await this.prisma.productVariant.findFirst({
@@ -557,6 +632,8 @@ export class ProductsService {
       const variant = await this.prisma.productVariant.create({
         data: {
           ...createVariantDto,
+          size,
+          gender,
           isActive: true,
         } as Prisma.ProductVariantUncheckedCreateInput,
       });
@@ -614,12 +691,30 @@ export class ProductsService {
     try {
       const variant = await this.prisma.productVariant.findUnique({
         where: { id },
+        include: { product: { include: { category: true } } },
       });
 
       if (!variant) {
         this.logger.warn(`Variante ${id} no encontrada`);
         throw new NotFoundException(`Variante con ID "${id}" no encontrada`);
       }
+
+      const { size, gender } = this.resolveSizeAndGender(
+        variant.product.category.hasSizes,
+        updateVariantDto.size ?? variant.size,
+        updateVariantDto.gender ?? variant.gender,
+      );
+
+      await this.assertVariantIsUnique(
+        variant.productId,
+        {
+          size,
+          gender,
+          color: updateVariantDto.color ?? variant.color,
+          shirtColor: updateVariantDto.shirtColor ?? variant.shirtColor,
+        },
+        id,
+      );
 
       if (updateVariantDto.sku && updateVariantDto.sku !== variant.sku) {
         const existingVariant: ProductVariant | null =
@@ -637,7 +732,7 @@ export class ProductsService {
 
       const updatedVariant = await this.prisma.productVariant.update({
         where: { id },
-        data: updateVariantDto,
+        data: { ...updateVariantDto, size, gender },
       });
 
       this.logger.log(`Variante ${id} actualizada exitosamente`);

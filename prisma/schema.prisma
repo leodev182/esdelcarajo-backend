@@ -126,6 +126,9 @@ model Category {
   icon        String?
   order       Int     @default(0)
 
+  // false → sus productos no llevan talla ni género (tazas, bolsos...)
+  hasSizes Boolean @default(true)
+
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -197,11 +200,12 @@ model ProductVariant {
   id        String @id @default(uuid())
   productId String
 
-  gender   Gender
-  size     Size
-  color     String
-  colorHex  String?
-  shirtColor String?
+  // Obligatorios solo si la categoría tiene hasSizes = true
+  gender     Gender?
+  size       Size?
+  color      String  @default("") // Color del estampado (opcional)
+  colorHex   String?
+  shirtColor String? // Color de la prenda u objeto: el que elige el cliente
 
   sku   String  @unique
   stock Int     @default(0)
@@ -219,7 +223,7 @@ model ProductVariant {
   orderItems OrderItem[]
   images     ProductImageVariant[]
 
-  @@unique([productId, gender, size, color])
+  @@unique([productId, gender, size, color, shirtColor])
   @@index([productId])
   @@index([sku])
   @@index([stock])
@@ -330,13 +334,14 @@ model OrderItem {
   orderId   String
   variantId String
 
-  productName   String
-  variantSize   Size
-  variantColor  String
-  variantGender Gender
-  price         Decimal @db.Decimal(10, 2)
-  quantity      Int
-  subtotal      Decimal @db.Decimal(10, 2)
+  productName       String
+  variantSize       Size?
+  variantColor      String
+  variantShirtColor String?
+  variantGender     Gender?
+  price             Decimal @db.Decimal(10, 2)
+  quantity          Int
+  subtotal          Decimal @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt

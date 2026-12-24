@@ -13,7 +13,13 @@ import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
 import { UpdateOrderItemDto } from './dto/update-order-item.dto';
 import { QueryOrdersDto } from './dto/query-orders.dto';
-import { OrderStatus, Role } from '@prisma/client';
+import {
+  Category,
+  OrderStatus,
+  Product,
+  ProductVariant,
+  Role,
+} from '@prisma/client';
 
 @Injectable()
 export class OrdersService {
@@ -24,6 +30,23 @@ export class OrdersService {
     private mailService: MailService,
     private eventEmitter: EventEmitter2,
   ) {}
+
+  /**
+   * Datos de la variante que quedan fijos en la orden.
+   * Sin talla ni género si la categoría no los usa.
+   */
+  private getVariantSnapshot(
+    variant: ProductVariant & { product: Product & { category: Category } },
+  ) {
+    const { hasSizes } = variant.product.category;
+
+    return {
+      variantSize: hasSizes ? variant.size : null,
+      variantGender: hasSizes ? variant.gender : null,
+      variantColor: variant.color,
+      variantShirtColor: variant.shirtColor,
+    };
+  }
 
   async createOrder(userId: string, dto: CreateOrderDto) {
     this.logger.log(`Iniciando creación de orden para usuario ${userId}`);
@@ -36,7 +59,7 @@ export class OrdersService {
             include: {
               variant: {
                 include: {
-                  product: true,
+                  product: { include: { category: true } },
                 },
               },
             },
@@ -108,9 +131,7 @@ export class OrdersService {
             create: cart.items.map((item) => ({
               variantId: item.variantId,
               productName: item.variant.product.name,
-              variantSize: item.variant.size,
-              variantColor: item.variant.color,
-              variantGender: item.variant.gender,
+              ...this.getVariantSnapshot(item.variant),
               price: item.variant.price,
               quantity: item.quantity,
               subtotal: Number(item.variant.price) * item.quantity,
@@ -541,6 +562,7 @@ export class OrdersService {
 
       const newVariant = await this.prisma.productVariant.findUnique({
         where: { id: dto.variantId },
+        include: { product: { include: { category: true } } },
       });
 
       if (!newVariant) throw new NotFoundException('Variante no encontrada');
@@ -569,9 +591,8 @@ export class OrdersService {
         where: { id: itemId },
         data: {
           variantId: dto.variantId,
-          variantSize: newVariant.size,
-          variantColor: newVariant.color,
-          variantGender: newVariant.gender,
+          productName: newVariant.product.name,
+          ...this.getVariantSnapshot(newVariant),
           price: newVariant.price,
           subtotal: newItemSubtotal,
         },

@@ -30,6 +30,7 @@ export class CartService {
                 id: true,
                 name: true,
                 slug: true,
+                category: { select: { hasSizes: true } },
                 images: {
                   where: { isActive: true },
                   orderBy: { order: 'asc' as const },

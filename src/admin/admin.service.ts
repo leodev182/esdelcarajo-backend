@@ -471,9 +471,18 @@ export class AdminService {
               select: {
                 id: true,
                 size: true,
+                color: true,
+                shirtColor: true,
                 stock: true,
                 price: true,
-                product: { select: { id: true, name: true, slug: true } },
+                product: {
+                  select: {
+                    id: true,
+                    name: true,
+                    slug: true,
+                    category: { select: { hasSizes: true } },
+                  },
+                },
                 images: {
                   take: 1,
                   select: { image: { select: { url: true } } },
