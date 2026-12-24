@@ -6,13 +6,17 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { QueryOrdersDto } from './dto/query-orders.dto';
-import { OrderStatus } from '@prisma/client';
+import { OrdersService } from '../orders/orders.service';
+import { OrderStatus, Role } from '@prisma/client';
 
 @Injectable()
 export class AdminService {
   private readonly logger = new Logger(AdminService.name);
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly ordersService: OrdersService,
+  ) {}
 
   /**
    * Obtener estadísticas generales del dashboard
@@ -413,29 +417,13 @@ export class AdminService {
         );
       }
 
-      const updateData: {
-        status: OrderStatus;
-        handledByAdminId?: string;
-        shippedAt?: Date;
-        deliveredAt?: Date;
-        cancelledAt?: Date;
-      } = {
-        status: newStatus,
-        ...(adminId && { handledByAdminId: adminId }),
-      };
-
-      if (newStatus === 'EN_CAMINO') {
-        updateData.shippedAt = new Date();
-      } else if (newStatus === 'ENTREGADO') {
-        updateData.deliveredAt = new Date();
-      } else if (newStatus === 'CANCELADO') {
-        updateData.cancelledAt = new Date();
-      }
-
-      const updatedOrder = await this.prisma.order.update({
-        where: { id: orderId },
-        data: updateData,
-      });
+      // El stock y los emails se manejan en un solo lugar
+      const updatedOrder = await this.ordersService.updateOrderStatus(
+        orderId,
+        { status: newStatus },
+        Role.ADMIN,
+        adminId,
+      );
 
       this.logger.log(
         `Estado de orden ${orderId} actualizado exitosamente a ${newStatus}`,

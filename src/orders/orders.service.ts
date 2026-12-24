@@ -2,13 +2,17 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Logger,
 } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../mail/mail.service';
-import { OrderCreatedEvent, OrderStatusUpdatedEvent } from '../events/order.events';
+import {
+  OrderCreatedEvent,
+  OrderStatusUpdatedEvent,
+} from '../events/order.events';
 import { CreateOrderDto } from './dto/create-order.dto';
 import { UpdateOrderStatusDto } from './dto/update-order-status.dto';
 import { UpdateOrderItemDto } from './dto/update-order-item.dto';
@@ -16,10 +20,28 @@ import { QueryOrdersDto } from './dto/query-orders.dto';
 import {
   Category,
   OrderStatus,
+  Prisma,
   Product,
   ProductVariant,
   Role,
 } from '@prisma/client';
+
+// Neon puede tardar más que los 5 s que Prisma da por defecto
+const TRANSACTION_OPTIONS = { maxWait: 5_000, timeout: 15_000 };
+
+interface StockItem {
+  variantId: string;
+  quantity: number;
+  productName: string;
+}
+
+/** Una orden cancelada o anulada ya devolvió su stock */
+const holdsStock = (status: OrderStatus): boolean =>
+  status !== OrderStatus.CANCELADO && status !== OrderStatus.ANULADA;
+
+// Mismo orden siempre: dos compras con los mismos productos no se bloquean entre sí
+const byVariant = (a: StockItem, b: StockItem): number =>
+  a.variantId.localeCompare(b.variantId);
 
 @Injectable()
 export class OrdersService {
@@ -46,6 +68,55 @@ export class OrdersService {
       variantColor: variant.color,
       variantShirtColor: variant.shirtColor,
     };
+  }
+
+  /**
+   * Descuenta stock solo si alcanza. La condición va en el mismo UPDATE,
+   * así dos compras simultáneas no pueden llevarse la misma unidad.
+   */
+  private async takeStock(tx: Prisma.TransactionClient, items: StockItem[]) {
+    for (const item of [...items].sort(byVariant)) {
+      const { count } = await tx.productVariant.updateMany({
+        where: { id: item.variantId, stock: { gte: item.quantity } },
+        data: { stock: { decrement: item.quantity } },
+      });
+
+      if (count === 0) {
+        throw new BadRequestException(
+          `Stock insuficiente para ${item.productName}`,
+        );
+      }
+    }
+  }
+
+  private async returnStock(tx: Prisma.TransactionClient, items: StockItem[]) {
+    for (const item of [...items].sort(byVariant)) {
+      await tx.productVariant.update({
+        where: { id: item.variantId },
+        data: { stock: { increment: item.quantity } },
+      });
+    }
+  }
+
+  /**
+   * Bloquea la orden hasta el final de la transacción y verifica que
+   * nadie le haya cambiado el estado desde que se leyó.
+   */
+  private async lockOrder(
+    tx: Prisma.TransactionClient,
+    orderId: string,
+    status: OrderStatus,
+  ) {
+    const { count } = await tx.order.updateMany({
+      where: { id: orderId, status },
+      data: { status },
+    });
+
+    if (count === 0) {
+      throw new ConflictException(
+        'La orden cambió mientras se procesaba. Recarga e intenta de nuevo',
+      );
+    }
   }
 
   async createOrder(userId: string, dto: CreateOrderDto) {
@@ -118,43 +189,67 @@ export class OrdersService {
 
       const total = subtotal;
 
-      const order = await this.prisma.order.create({
-        data: {
-          userId,
-          addressId: dto.addressId,
-          subtotal,
-          total,
-          status: OrderStatus.PENDING_PAYMENT,
-          paymentMethod: dto.paymentMethod,
-          customerNotes: dto.customerNotes,
-          items: {
-            create: cart.items.map((item) => ({
-              variantId: item.variantId,
-              productName: item.variant.product.name,
-              ...this.getVariantSnapshot(item.variant),
-              price: item.variant.price,
-              quantity: item.quantity,
-              subtotal: Number(item.variant.price) * item.quantity,
-            })),
+      const order = await this.prisma.$transaction(async (tx) => {
+        // Vaciar el carrito primero evita que un doble clic cree dos órdenes
+        const { count } = await tx.cartItem.deleteMany({
+          where: {
+            OR: cart.items.map(({ id, quantity }) => ({ id, quantity })),
           },
-        },
-        include: {
-          items: {
-            include: {
-              variant: true,
+        });
+
+        if (count !== cart.items.length) {
+          throw new ConflictException(
+            'Tu carrito cambió mientras se procesaba la compra. Revísalo e intenta de nuevo',
+          );
+        }
+
+        await this.takeStock(
+          tx,
+          cart.items.map((item) => ({
+            variantId: item.variantId,
+            quantity: item.quantity,
+            productName: item.variant.product.name,
+          })),
+        );
+
+        return tx.order.create({
+          data: {
+            userId,
+            addressId: dto.addressId,
+            subtotal,
+            total,
+            status: OrderStatus.PENDING_PAYMENT,
+            paymentMethod: dto.paymentMethod,
+            customerNotes: dto.customerNotes,
+            items: {
+              create: cart.items.map((item) => ({
+                variantId: item.variantId,
+                productName: item.variant.product.name,
+                ...this.getVariantSnapshot(item.variant),
+                price: item.variant.price,
+                quantity: item.quantity,
+                subtotal: Number(item.variant.price) * item.quantity,
+              })),
             },
           },
-          address: true,
-          user: {
-            select: {
-              id: true,
-              email: true,
-              name: true,
-              phone: true,
+          include: {
+            items: {
+              include: {
+                variant: true,
+              },
+            },
+            address: true,
+            user: {
+              select: {
+                id: true,
+                email: true,
+                name: true,
+                phone: true,
+              },
             },
           },
-        },
-      });
+        });
+      }, TRANSACTION_OPTIONS);
 
       this.logger.log(
         `Orden ${order.id} creada exitosamente - Total: $${total} - Items: ${cart.items.length}`,
@@ -164,24 +259,6 @@ export class OrdersService {
         OrderCreatedEvent.EVENT,
         new OrderCreatedEvent(order.id, userId, total),
       );
-
-      for (const item of cart.items) {
-        await this.prisma.productVariant.update({
-          where: { id: item.variantId },
-          data: {
-            stock: {
-              decrement: item.quantity,
-            },
-          },
-        });
-
-      }
-
-      await this.prisma.cartItem.deleteMany({
-        where: { cartId: cart.id },
-      });
-
-      this.logger.log(`Carrito ${cart.id} vaciado exitosamente`);
 
       await this.mailService.sendOrderCreatedEmail(
         order.user.email,
@@ -359,7 +436,7 @@ export class OrdersService {
         paidAt?: Date;
         shippedAt?: Date;
         deliveredAt?: Date;
-        cancelledAt?: Date;
+        cancelledAt?: Date | null;
       } = {
         status: dto.status,
         adminNotes: dto.adminNotes,
@@ -381,49 +458,50 @@ export class OrdersService {
         case OrderStatus.CANCELADO:
         case OrderStatus.ANULADA:
           updateData.cancelledAt = now;
-          if (
-            order.status !== OrderStatus.CANCELADO &&
-            order.status !== OrderStatus.ANULADA
-          ) {
-            const orderWithItems = await this.prisma.order.findUnique({
-              where: { id: orderId },
-              include: { items: true },
-            });
-            if (orderWithItems) {
-              for (const item of orderWithItems.items) {
-                await this.prisma.productVariant.update({
-                  where: { id: item.variantId },
-                  data: { stock: { increment: item.quantity } },
-                });
-              }
-              this.logger.log(
-                `Stock restaurado para ${orderWithItems.items.length} items de orden ${orderId}`,
-              );
-            }
-          }
           break;
       }
 
-      const updatedOrder = await this.prisma.order.update({
-        where: { id: orderId },
-        data: updateData,
-        include: {
-          items: {
-            include: {
-              variant: true,
+      const heldStock = holdsStock(order.status);
+      const willHoldStock = holdsStock(dto.status);
+
+      if (!heldStock && willHoldStock) {
+        updateData.cancelledAt = null;
+      }
+
+      const updatedOrder = await this.prisma.$transaction(async (tx) => {
+        await this.lockOrder(tx, orderId, order.status);
+
+        if (heldStock !== willHoldStock) {
+          const items = await tx.orderItem.findMany({ where: { orderId } });
+
+          if (willHoldStock) {
+            await this.takeStock(tx, items);
+          } else {
+            await this.returnStock(tx, items);
+          }
+        }
+
+        return tx.order.update({
+          where: { id: orderId },
+          data: updateData,
+          include: {
+            items: {
+              include: {
+                variant: true,
+              },
+            },
+            address: true,
+            user: {
+              select: {
+                id: true,
+                email: true,
+                name: true,
+                phone: true,
+              },
             },
           },
-          address: true,
-          user: {
-            select: {
-              id: true,
-              email: true,
-              name: true,
-              phone: true,
-            },
-          },
-        },
-      });
+        });
+      }, TRANSACTION_OPTIONS);
 
       this.logger.log(
         `Orden ${orderId} actualizada exitosamente a estado ${dto.status}`,
@@ -567,58 +645,61 @@ export class OrdersService {
 
       if (!newVariant) throw new NotFoundException('Variante no encontrada');
 
-      if (newVariant.stock < item.quantity && newVariant.id !== item.variantId) {
-        throw new BadRequestException(
-          `Stock insuficiente para la variante seleccionada. Disponible: ${newVariant.stock}`,
-        );
-      }
-
-      if (item.variantId !== dto.variantId) {
-        await this.prisma.productVariant.update({
-          where: { id: item.variantId },
-          data: { stock: { increment: item.quantity } },
-        });
-
-        await this.prisma.productVariant.update({
-          where: { id: dto.variantId },
-          data: { stock: { decrement: item.quantity } },
-        });
-      }
-
       const newItemSubtotal = Number(newVariant.price) * item.quantity;
 
-      await this.prisma.orderItem.update({
-        where: { id: itemId },
-        data: {
-          variantId: dto.variantId,
-          productName: newVariant.product.name,
-          ...this.getVariantSnapshot(newVariant),
-          price: newVariant.price,
-          subtotal: newItemSubtotal,
-        },
-      });
+      const updatedOrder = await this.prisma.$transaction(async (tx) => {
+        await this.lockOrder(tx, orderId, order.status);
 
-      const allItems = await this.prisma.orderItem.findMany({
-        where: { orderId },
-      });
-      const newSubtotal = allItems.reduce(
-        (sum, i) => sum + Number(i.subtotal),
-        0,
-      );
+        const { count } = await tx.orderItem.updateMany({
+          where: { id: itemId, variantId: item.variantId },
+          data: {
+            variantId: dto.variantId,
+            productName: newVariant.product.name,
+            ...this.getVariantSnapshot(newVariant),
+            price: newVariant.price,
+            subtotal: newItemSubtotal,
+          },
+        });
 
-      const updatedOrder = await this.prisma.order.update({
-        where: { id: orderId },
-        data: { subtotal: newSubtotal, total: newSubtotal },
-        include: {
-          items: {
-            include: { variant: { include: { product: true } } },
+        if (count === 0) {
+          throw new ConflictException(
+            'El producto de la orden cambió mientras se procesaba. Recarga e intenta de nuevo',
+          );
+        }
+
+        if (item.variantId !== dto.variantId && holdsStock(order.status)) {
+          await this.takeStock(tx, [
+            {
+              variantId: dto.variantId,
+              quantity: item.quantity,
+              productName: newVariant.product.name,
+            },
+          ]);
+          await this.returnStock(tx, [item]);
+        }
+
+        const allItems = await tx.orderItem.findMany({
+          where: { orderId },
+        });
+        const newSubtotal = allItems.reduce(
+          (sum, i) => sum + Number(i.subtotal),
+          0,
+        );
+
+        return tx.order.update({
+          where: { id: orderId },
+          data: { subtotal: newSubtotal, total: newSubtotal },
+          include: {
+            items: {
+              include: { variant: { include: { product: true } } },
+            },
+            address: true,
+            user: {
+              select: { id: true, email: true, name: true, phone: true },
+            },
           },
-          address: true,
-          user: {
-            select: { id: true, email: true, name: true, phone: true },
-          },
-        },
-      });
+        });
+      }, TRANSACTION_OPTIONS);
 
       this.logger.log(
         `Item ${itemId} actualizado exitosamente en orden ${orderId}`,

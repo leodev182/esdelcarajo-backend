@@ -1,9 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   NotFoundException,
 } from '@nestjs/common';
+import { EventEmitter2 } from '@nestjs/event-emitter';
 import { OrdersService } from './orders.service';
 import { PrismaService } from '../prisma/prisma.service';
 import { MailService } from '../mail/mail.service';
@@ -18,12 +20,16 @@ const mockPrisma = {
     findMany: jest.fn(),
     count: jest.fn(),
     update: jest.fn(),
+    updateMany: jest.fn(),
   },
+  orderItem: { findMany: jest.fn(), updateMany: jest.fn() },
   productVariant: {
     update: jest.fn(),
+    updateMany: jest.fn(),
     findUnique: jest.fn(),
   },
   cartItem: { deleteMany: jest.fn() },
+  $transaction: jest.fn(),
 };
 
 const mockMailService = {
@@ -40,7 +46,12 @@ const mockVariant = {
   size: 'M',
   color: 'Negro',
   gender: 'MEN',
-  product: { id: 'prod-1', name: 'Franela Del Carajo', isActive: true },
+  product: {
+    id: 'prod-1',
+    name: 'Franela Del Carajo',
+    isActive: true,
+    category: { hasSizes: true },
+  },
 };
 
 const mockCartWithItems = {
@@ -83,11 +94,15 @@ describe('OrdersService', () => {
         OrdersService,
         { provide: PrismaService, useValue: mockPrisma },
         { provide: MailService, useValue: mockMailService },
+        { provide: EventEmitter2, useValue: { emit: jest.fn() } },
       ],
     }).compile();
 
     service = module.get<OrdersService>(OrdersService);
     jest.clearAllMocks();
+    mockPrisma.$transaction.mockImplementation((fn) => fn(mockPrisma));
+    mockPrisma.order.updateMany.mockResolvedValue({ count: 1 });
+    mockPrisma.productVariant.updateMany.mockResolvedValue({ count: 1 });
   });
 
   it('debería estar definido', () => {
@@ -115,19 +130,35 @@ describe('OrdersService', () => {
       expect(result.id).toBe('order-1');
       expect(mockPrisma.order.create).toHaveBeenCalledTimes(1);
       expect(mockPrisma.cartItem.deleteMany).toHaveBeenCalledWith({
-        where: { cartId: 'cart-1' },
+        where: { OR: [{ id: 'item-1', quantity: 2 }] },
       });
     });
 
     it('decrementa el stock de cada variante', async () => {
       await service.createOrder('user-1', dto);
 
-      expect(mockPrisma.productVariant.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: 'var-1' },
-          data: { stock: { decrement: 2 } },
-        }),
+      expect(mockPrisma.productVariant.updateMany).toHaveBeenCalledWith({
+        where: { id: 'var-1', stock: { gte: 2 } },
+        data: { stock: { decrement: 2 } },
+      });
+    });
+
+    it('no crea la orden si otro cliente se llevó el stock', async () => {
+      mockPrisma.productVariant.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      await expect(service.createOrder('user-1', dto)).rejects.toThrow(
+        BadRequestException,
       );
+      expect(mockPrisma.order.create).not.toHaveBeenCalled();
+    });
+
+    it('no crea la orden dos veces si el carrito ya se procesó', async () => {
+      mockPrisma.cartItem.deleteMany.mockResolvedValueOnce({ count: 0 });
+
+      await expect(service.createOrder('user-1', dto)).rejects.toThrow(
+        ConflictException,
+      );
+      expect(mockPrisma.order.create).not.toHaveBeenCalled();
     });
 
     it('envía email de confirmación al usuario', async () => {
@@ -245,7 +276,12 @@ describe('OrdersService', () => {
   // updateOrderStatus
   // ─────────────────────────────────────────────
   describe('updateOrderStatus', () => {
+    const items = [
+      { variantId: 'var-1', quantity: 2, productName: 'Franela Del Carajo' },
+    ];
+
     beforeEach(() => {
+      mockPrisma.orderItem.findMany.mockResolvedValue(items);
       mockPrisma.order.findUnique.mockResolvedValue(mockOrder);
       mockPrisma.order.update.mockResolvedValue({
         ...mockOrder,
@@ -312,6 +348,67 @@ describe('OrdersService', () => {
           data: expect.objectContaining({ shippedAt: expect.any(Date) }),
         }),
       );
+    });
+
+    it('devuelve el stock al cancelar', async () => {
+      await service.updateOrderStatus(
+        'order-1',
+        { status: OrderStatus.CANCELADO },
+        Role.ADMIN,
+      );
+
+      expect(mockPrisma.productVariant.update).toHaveBeenCalledWith({
+        where: { id: 'var-1' },
+        data: { stock: { increment: 2 } },
+      });
+    });
+
+    it('vuelve a descontar el stock al reactivar una orden cancelada', async () => {
+      mockPrisma.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.CANCELADO,
+      });
+
+      await service.updateOrderStatus(
+        'order-1',
+        { status: OrderStatus.PAGO_CONFIRMADO },
+        Role.ADMIN,
+      );
+
+      expect(mockPrisma.productVariant.updateMany).toHaveBeenCalledWith({
+        where: { id: 'var-1', stock: { gte: 2 } },
+        data: { stock: { decrement: 2 } },
+      });
+    });
+
+    it('no reactiva la orden si ya no hay stock', async () => {
+      mockPrisma.order.findUnique.mockResolvedValue({
+        ...mockOrder,
+        status: OrderStatus.CANCELADO,
+      });
+      mockPrisma.productVariant.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      await expect(
+        service.updateOrderStatus(
+          'order-1',
+          { status: OrderStatus.PAGO_CONFIRMADO },
+          Role.ADMIN,
+        ),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockPrisma.order.update).not.toHaveBeenCalled();
+    });
+
+    it('no mueve stock si otro admin ya cambió la orden', async () => {
+      mockPrisma.order.updateMany.mockResolvedValueOnce({ count: 0 });
+
+      await expect(
+        service.updateOrderStatus(
+          'order-1',
+          { status: OrderStatus.CANCELADO },
+          Role.ADMIN,
+        ),
+      ).rejects.toThrow(ConflictException);
+      expect(mockPrisma.productVariant.update).not.toHaveBeenCalled();
     });
 
     it('no envía email para estado CANCELADO', async () => {
