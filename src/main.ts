@@ -50,7 +50,8 @@ async function bootstrap() {
     }),
   );
 
-  app.setGlobalPrefix('api');
+  // robots.txt va en la raíz: los crawlers no lo buscan en /api
+  app.setGlobalPrefix('api', { exclude: ['robots.txt'] });
 
   const port = process.env.PORT || 3001;
   await app.listen(port);
