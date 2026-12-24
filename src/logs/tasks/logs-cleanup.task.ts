@@ -1,6 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { Cron, CronExpression } from '@nestjs/schedule';
+import { Cron } from '@nestjs/schedule';
 import { LogsService } from '../logs.service';
+
+const BATCH_SIZE = 1000;
+const MAX_BATCHES = 12;
 
 @Injectable()
 export class LogsCleanupTask {
@@ -9,18 +12,28 @@ export class LogsCleanupTask {
   constructor(private readonly logsService: LogsService) {}
 
   /**
-   * Limpieza cada hora en batches de 1000.
-   * Más estable que un batch enorme a las 2am.
+   * Limpieza dos veces al día en batches de 1000.
+   * Corre justo después de los crons del BCV (5:00 y 15:00 VET) para aprovechar
+   * que Neon ya está despierto y no gastar horas de cómputo del plan Free.
    */
-  @Cron(CronExpression.EVERY_HOUR)
+  @Cron('2 5,15 * * *', {
+    timeZone: 'America/Caracas',
+    name: 'logs-cleanup',
+  })
   async cleanupExpiredLogs() {
     this.logger.log('Iniciando limpieza de logs expirados...');
 
     try {
-      const result = await this.logsService.deleteExpiredLogs();
+      let total = 0;
 
-      if (result.count > 0) {
-        this.logger.log(`Limpieza completada: ${result.count} logs eliminados`);
+      for (let batch = 0; batch < MAX_BATCHES; batch++) {
+        const { count } = await this.logsService.deleteExpiredLogs();
+        total += count;
+        if (count < BATCH_SIZE) break;
+      }
+
+      if (total > 0) {
+        this.logger.log(`Limpieza completada: ${total} logs eliminados`);
       }
     } catch (error) {
       this.logger.error('Error en limpieza de logs:', error);
